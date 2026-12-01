@@ -1,13 +1,22 @@
 """FastAPI application for the QAOA Max-Cut solver."""
+import numpy as np
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from models.request import SolveRequest
-from models.response import SolveResponse, GraphInfo, QAOAResult, ClassicalResult
+
+from models.request import SolveRequest, NoiseSweepRequest, NoiseConfig, MitigationConfig, ObjectiveConfig
+from models.response import (
+    SolveResponse, SweepResponse, SweepPoint,
+    GraphInfo, QAOAResult, ClassicalResult,
+    NoiseResult, NoisePoint, MitigatedPoint, ZneDetail, GateCount, CvarResult,
+)
 from solvers.graph_utils import compute_costs, bitstr
-from solvers.qaoa_solver import run_qaoa
+from solvers.qaoa_solver import run_qaoa, qaoa_state
+from solvers.qaoa_density import run_qaoa_noisy, measured_probs, cvar
+from solvers.mitigation import readout_mitigate, run_zne
+from solvers.noise_model import sample_counts
 from solvers import classical as classical_solvers
 
-app = FastAPI(title="QAOA Max-Cut API", version="1.0.0")
+app = FastAPI(title="QAOA Max-Cut API", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -19,12 +28,13 @@ app.add_middleware(
 
 
 @app.get("/api/health")
-async def health():
+def health():
     return {"status": "ok"}
 
 
-@app.post("/api/solve", response_model=SolveResponse)
-async def solve(request: SolveRequest) -> SolveResponse:
+# exclude_unset keeps the noiseless response identical to v1 (no "noise" key on qaoa)
+@app.post("/api/solve", response_model=SolveResponse, response_model_exclude_unset=True)
+def solve(request: SolveRequest) -> SolveResponse:
     n = len(request.nodes)
     edges = [tuple(e) for e in request.edges]
     costs = compute_costs(n, edges)
@@ -32,46 +42,33 @@ async def solve(request: SolveRequest) -> SolveResponse:
 
     graph_info = GraphInfo(nodes=request.nodes, edges=request.edges, max_cut=max_cut)
 
-    # QAOA
     qaoa_result = None
     if "qaoa" in request.algorithms:
-        raw = run_qaoa(
-            n=n,
-            edges=edges,
-            p=request.p,
-            restarts=request.restarts,
-            seed=request.seed,
-        )
-        probs_dict = {bitstr(z, n): float(raw["probs"][z]) for z in range(2 ** n)}
-        optimal = [bitstr(z, n) for z in range(2 ** n) if costs[z] == max_cut]
-        qaoa_result = QAOAResult(
+        raw = run_qaoa(n=n, edges=edges, p=request.p, restarts=request.restarts, seed=request.seed)
+        fields = dict(
             expected_cut=raw["exp_cut"],
             approximation_ratio=raw["ratio"],
-            optimal_bitstrings=optimal,
-            probabilities=probs_dict,
-            params={
-                "gamma": raw["params"][: request.p].tolist(),
-                "beta": raw["params"][request.p :].tolist(),
-            },
+            optimal_bitstrings=[bitstr(z, n) for z in range(2 ** n) if costs[z] == max_cut],
+            probabilities={bitstr(z, n): float(raw["probs"][z]) for z in range(2 ** n)},
+            params={"gamma": raw["params"][:request.p].tolist(), "beta": raw["params"][request.p:].tolist()},
             p=raw["p"],
             evaluations=raw["evals"],
             time_seconds=raw["time"],
         )
+        if request.noise is not None:
+            fields["noise"] = _noise_result(
+                n, edges, costs, request.p, request.restarts, request.seed,
+                request.noise, request.mitigation, request.objective,
+            )
+        qaoa_result = QAOAResult(**fields)
 
-    # Classical
     classical_results = {}
     algo_map = {
         "brute_force": lambda: classical_solvers.brute_force(n, costs),
         "greedy": lambda: classical_solvers.greedy(n, edges, costs, request.seed),
-        "local_search": lambda: classical_solvers.local_search(
-            n, costs, request.restarts, request.seed
-        ),
-        "random_sampling": lambda: classical_solvers.random_sampling(
-            n, costs, 100, request.seed
-        ),
-        "goemans_williamson": lambda: classical_solvers.goemans_williamson(
-            n, edges, costs, request.seed
-        ),
+        "local_search": lambda: classical_solvers.local_search(n, costs, request.restarts, request.seed),
+        "random_sampling": lambda: classical_solvers.random_sampling(n, costs, 100, request.seed),
+        "goemans_williamson": lambda: classical_solvers.goemans_williamson(n, edges, costs, request.seed),
     }
     for algo in request.algorithms:
         if algo == "qaoa" or algo not in algo_map:
@@ -86,3 +83,126 @@ async def solve(request: SolveRequest) -> SolveResponse:
         )
 
     return SolveResponse(graph=graph_info, qaoa=qaoa_result, classical=classical_results)
+
+
+# ── Noise helpers ─────────────────────────────────────────────────────────────
+
+def _optimize_noisy(n, edges, costs, p, restarts, seed, nc: NoiseConfig, oc: ObjectiveConfig | None,
+                    p2=None, warm_start=None):
+    r01, r10 = nc.flip_probs
+    return run_qaoa_noisy(
+        n=n, edges=edges, costs=costs, p=p, restarts=restarts, seed=seed,
+        p1=nc.p1, p2=nc.p2 if p2 is None else p2, r01=r01, r10=r10,
+        shots=nc.shots, train_on=nc.train_on, shot_noise_in_optimizer=nc.shot_noise_in_optimizer,
+        objective=oc.type if oc else "mean", alpha=oc.alpha if oc else 1.0,
+        warm_start=warm_start,
+    )
+
+
+def _evaluate(params, n, edges, costs, p, nc: NoiseConfig, mc: MitigationConfig | None, p2=None) -> dict:
+    """Evaluate the same final angles ideal, noisy and mitigated. Values are expected cuts."""
+    r01, r10 = nc.flip_probs
+    p2 = nc.p2 if p2 is None else p2
+    ideal = np.abs(qaoa_state(params, p, costs)) ** 2
+    noisy = measured_probs(params, p, n, edges, nc.p1, p2, r01, r10)
+    out = {"ideal": ideal, "noisy": noisy}
+    if mc is not None and mc.readout:
+        out["readout"] = readout_mitigate(noisy, r01, r10, n)
+    if mc is not None and mc.zne:
+        out["zne"] = run_zne(params, p, n, edges, costs, nc.p1, p2, r01, r10, mc.zne_factors, mc.zne_method)
+        if mc.readout:
+            out["readout+zne"] = run_zne(params, p, n, edges, costs, nc.p1, p2, r01, r10,
+                                         mc.zne_factors, mc.zne_method, readout_fix=True)
+    return out
+
+
+def _noise_result(n, edges, costs, p, restarts, seed, nc, mc, oc) -> NoiseResult:
+    max_cut = float(costs.max())
+    optimal = costs == max_cut
+    ratio = lambda v: v / max_cut if max_cut > 0 else 0.0
+    as_dict = lambda probs: {bitstr(z, n): float(probs[z]) for z in range(2 ** n)}
+
+    params = _optimize_noisy(n, edges, costs, p, restarts, seed, nc, oc)["params"]
+    ev = _evaluate(params, n, edges, costs, p, nc, mc)
+
+    def point(probs, sampled=False) -> NoisePoint:
+        best_of_shots, most_frequent = None, int(np.argmax(probs))
+        if sampled and nc.shots:
+            counts = sample_counts(probs, nc.shots, seed)
+            best_of_shots = float(costs[counts > 0].max())
+            most_frequent = int(np.argmax(counts))
+        exp = float(probs @ costs)
+        return NoisePoint(
+            expected_cut=exp, approximation_ratio=ratio(exp), p_optimal=float(probs[optimal].sum()),
+            probabilities=as_dict(probs), most_frequent_bitstring=bitstr(most_frequent, n),
+            best_of_shots=best_of_shots,
+        )
+
+    mitigated: list[MitigatedPoint] = []
+    if "readout" in ev:
+        probs = ev["readout"]
+        exp = float(probs @ costs)
+        mitigated.append(MitigatedPoint(
+            name="readout", expected_cut=exp, approximation_ratio=ratio(exp),
+            p_optimal=float(probs[optimal].sum()), probabilities=as_dict(probs), zne=None,
+        ))
+    for name, base in (("zne", ev["noisy"]), ("readout+zne", ev.get("readout"))):
+        if name not in ev:
+            continue
+        z = ev[name]
+        mitigated.append(MitigatedPoint(
+            name=name, expected_cut=z["extrapolated"], approximation_ratio=ratio(z["extrapolated"]),
+            p_optimal=None, probabilities=as_dict(base),
+            zne=ZneDetail(factors=z["factors"], values=z["values"], method=z["method"], fit=z["fit"]),
+        ))
+
+    cvar_result = None
+    if oc is not None and oc.type == "cvar":
+        cvar_result = CvarResult(alpha=oc.alpha, value=cvar(ev["noisy"], costs, oc.alpha))
+
+    n_edges = len(edges)
+    return NoiseResult(
+        # re-validate from a full dump so defaults count as set and survive exclude_unset
+        model=NoiseConfig.model_validate(nc.model_dump()),
+        random_guess_ratio=ratio(n_edges / 2),
+        gate_counts=GateCount(h=n, rx=n * p, rzz=n_edges * p, cnot_equivalent=2 * n_edges * p),
+        ideal=point(ev["ideal"]),
+        noisy=point(ev["noisy"], sampled=True),
+        mitigated=mitigated,
+        cvar=cvar_result,
+    )
+
+
+# ── /api/noise-sweep ──────────────────────────────────────────────────────────
+
+@app.post("/api/noise-sweep", response_model=SweepResponse)
+def noise_sweep(request: NoiseSweepRequest) -> SweepResponse:
+    n = len(request.nodes)
+    edges = [tuple(e) for e in request.edges]
+    costs = compute_costs(n, edges)
+    max_cut = float(costs.max())
+    nc, mc, oc = request.noise, request.mitigation, request.objective
+    ratio = lambda v: v / max_cut if max_cut > 0 else 0.0
+
+    points: list[SweepPoint] = []
+    prev_params, prev_p = None, None
+    for x in sorted(request.sweep.values):
+        if request.sweep.kind == "p":
+            p, p2 = int(x), nc.p2
+            warm = prev_params if prev_p is not None and prev_p < p else None
+        else:
+            p, p2, warm = 1, float(x), None
+        params = _optimize_noisy(n, edges, costs, p, request.restarts, request.seed, nc, oc,
+                                 p2=p2, warm_start=warm)["params"]
+        prev_params, prev_p = params, p
+        ev = _evaluate(params, n, edges, costs, p, nc, mc, p2=p2)
+        points.append(SweepPoint(
+            x=float(x),
+            ideal=ratio(float(ev["ideal"] @ costs)),
+            noisy=ratio(float(ev["noisy"] @ costs)),
+            readout=ratio(float(ev["readout"] @ costs)) if "readout" in ev else None,
+            zne=ratio(ev["zne"]["extrapolated"]) if "zne" in ev else None,
+            readout_zne=ratio(ev["readout+zne"]["extrapolated"]) if "readout+zne" in ev else None,
+        ))
+
+    return SweepResponse(random_guess_ratio=ratio(len(edges) / 2), points=points)
