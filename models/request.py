@@ -2,6 +2,10 @@
 from typing import Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
+MAX_NODES = 12
+MAX_EDGES = MAX_NODES * (MAX_NODES - 1) // 2
+MAX_SEED = 2**32 - 1
+
 VALID_ALGORITHMS = {
     "qaoa",
     "brute_force",
@@ -10,6 +14,23 @@ VALID_ALGORITHMS = {
     "random_sampling",
     "goemans_williamson",
 }
+
+
+def check_graph(nodes: list[int], edges: list[tuple[int, int]]) -> None:
+    """Nodes must be exactly 0..n-1; edges must join two different existing nodes, each pair once."""
+    n = len(nodes)
+    if sorted(nodes) != list(range(n)):
+        raise ValueError(f"nodes must be the integers 0 to {n - 1}, each once")
+    seen = set()
+    for u, v in edges:
+        if not (0 <= u < n and 0 <= v < n):
+            raise ValueError(f"edge ({u}, {v}) uses a node that is not in nodes")
+        if u == v:
+            raise ValueError(f"edge ({u}, {v}) is a self-loop")
+        key = (min(u, v), max(u, v))
+        if key in seen:
+            raise ValueError(f"edge ({u}, {v}) appears more than once")
+        seen.add(key)
 
 
 class NoiseConfig(BaseModel):
@@ -61,17 +82,22 @@ class SweepConfig(BaseModel):
 
 
 class SolveRequest(BaseModel):
-    nodes: list[int] = Field(..., min_length=2, max_length=20)
-    edges: list[tuple[int, int]] = Field(..., min_length=1)
-    p: int = Field(default=1, ge=1, le=5)
-    restarts: int = Field(default=10, ge=1, le=100)
-    seed: int = Field(default=42, ge=0)
+    nodes: list[int] = Field(..., min_length=2, max_length=MAX_NODES)
+    edges: list[tuple[int, int]] = Field(..., min_length=1, max_length=MAX_EDGES)
+    p: int = Field(default=1, ge=1, le=3)
+    restarts: int = Field(default=10, ge=1, le=20)
+    seed: int = Field(default=42, ge=0, le=MAX_SEED)
     algorithms: list[str] = Field(
         default=["qaoa", "brute_force", "greedy", "local_search"]
     )
     noise: Optional[NoiseConfig] = None
     mitigation: Optional[MitigationConfig] = None
     objective: Optional[ObjectiveConfig] = None
+
+    @model_validator(mode="after")
+    def validate_graph(self) -> "SolveRequest":
+        check_graph(self.nodes, self.edges)
+        return self
 
     @model_validator(mode="after")
     def validate_algorithms(self) -> "SolveRequest":
@@ -85,8 +111,6 @@ class SolveRequest(BaseModel):
         if self.noise is not None:
             if len(self.nodes) > 8:
                 raise ValueError("Noise simulation requires n ≤ 8")
-            if self.p > 3:
-                raise ValueError("Noise simulation requires p ≤ 3")
             if self.restarts > 10:
                 raise ValueError("Noise simulation requires restarts ≤ 10")
         if self.mitigation is not None and self.noise is None:
@@ -95,17 +119,18 @@ class SolveRequest(BaseModel):
 
 
 class NoiseSweepRequest(BaseModel):
-    nodes: list[int] = Field(..., min_length=2, max_length=20)
-    edges: list[tuple[int, int]] = Field(..., min_length=1)
+    nodes: list[int] = Field(..., min_length=2, max_length=MAX_NODES)
+    edges: list[tuple[int, int]] = Field(..., min_length=1, max_length=MAX_EDGES)
     noise: NoiseConfig
     mitigation: Optional[MitigationConfig] = None
     objective: Optional[ObjectiveConfig] = None
     restarts: int = Field(default=3, ge=1, le=5)
-    seed: int = Field(default=42, ge=0)
+    seed: int = Field(default=42, ge=0, le=MAX_SEED)
     sweep: SweepConfig
 
     @model_validator(mode="after")
     def validate_sweep_constraints(self) -> "NoiseSweepRequest":
+        check_graph(self.nodes, self.edges)
         if len(self.nodes) > 6:
             raise ValueError("Noise sweep requires n ≤ 6")
         if self.sweep.kind == "p":

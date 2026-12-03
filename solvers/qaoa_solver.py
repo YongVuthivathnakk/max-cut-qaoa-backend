@@ -34,7 +34,7 @@ def expected_cut(params: np.ndarray, p: int, costs: np.ndarray) -> float:
     return float(np.sum(np.abs(psi) ** 2 * costs))
 
 
-def run_qaoa(n: int, edges: list, p: int = 1, restarts: int = 30, seed: int = 0) -> dict:
+def run_qaoa(n: int, edges: list, p: int = 1, restarts: int = 30, seed: int = 0, deadline=None) -> dict:
     """Multi-restart COBYLA optimizer for QAOA.
 
     Returns dict with keys: exp_cut, ratio, probs, params, p, evals, time
@@ -49,6 +49,8 @@ def run_qaoa(n: int, edges: list, p: int = 1, restarts: int = 30, seed: int = 0)
     n_evals = 0
 
     for _ in range(restarts):
+        if deadline is not None:
+            deadline.check()
         x0 = np.concatenate([
             rng.uniform(0, np.pi, p),
             rng.uniform(0, np.pi / 2, p)
