@@ -1,0 +1,18 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: max-cut-qaoa-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      # Set this in the dashboard once the Vercel URL exists, e.g. https://max-cut-qaoa.vercel.app
+      - key: ALLOWED_ORIGINS
+        sync: false
+      # One solve at a time: the free instance has a fraction of one CPU.
+      - key: MAX_CONCURRENT_SOLVES
+        value: "1"
+      - key: REQUEST_TIME_LIMIT_SECONDS
+        value: "60"
