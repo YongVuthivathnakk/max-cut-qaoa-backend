@@ -1,4 +1,6 @@
 """FastAPI application for the QAOA Max-Cut solver."""
+import os
+
 import numpy as np
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,12 +17,13 @@ from solvers.qaoa_density import run_qaoa_noisy, measured_probs, cvar
 from solvers.mitigation import readout_mitigate, run_zne
 from solvers.noise_model import sample_counts
 from solvers import classical as classical_solvers
+from limits import solve_slot
 
 app = FastAPI(title="QAOA Max-Cut API", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=[o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "http://localhost:3000").split(",") if o.strip()],
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],
@@ -35,6 +38,11 @@ def health():
 # exclude_unset keeps the noiseless response identical to v1 (no "noise" key on qaoa)
 @app.post("/api/solve", response_model=SolveResponse, response_model_exclude_unset=True)
 def solve(request: SolveRequest) -> SolveResponse:
+    with solve_slot() as deadline:
+        return _solve(request, deadline)
+
+
+def _solve(request: SolveRequest, deadline) -> SolveResponse:
     n = len(request.nodes)
     edges = [tuple(e) for e in request.edges]
     costs = compute_costs(n, edges)
@@ -44,7 +52,7 @@ def solve(request: SolveRequest) -> SolveResponse:
 
     qaoa_result = None
     if "qaoa" in request.algorithms:
-        raw = run_qaoa(n=n, edges=edges, p=request.p, restarts=request.restarts, seed=request.seed)
+        raw = run_qaoa(n=n, edges=edges, p=request.p, restarts=request.restarts, seed=request.seed, deadline=deadline)
         fields = dict(
             expected_cut=raw["exp_cut"],
             approximation_ratio=raw["ratio"],
@@ -58,7 +66,7 @@ def solve(request: SolveRequest) -> SolveResponse:
         if request.noise is not None:
             fields["noise"] = _noise_result(
                 n, edges, costs, request.p, request.restarts, request.seed,
-                request.noise, request.mitigation, request.objective,
+                request.noise, request.mitigation, request.objective, deadline,
             )
         qaoa_result = QAOAResult(**fields)
 
@@ -88,18 +96,18 @@ def solve(request: SolveRequest) -> SolveResponse:
 # ── Noise helpers ─────────────────────────────────────────────────────────────
 
 def _optimize_noisy(n, edges, costs, p, restarts, seed, nc: NoiseConfig, oc: ObjectiveConfig | None,
-                    p2=None, warm_start=None):
+                    p2=None, warm_start=None, deadline=None):
     r01, r10 = nc.flip_probs
     return run_qaoa_noisy(
         n=n, edges=edges, costs=costs, p=p, restarts=restarts, seed=seed,
         p1=nc.p1, p2=nc.p2 if p2 is None else p2, r01=r01, r10=r10,
         shots=nc.shots, train_on=nc.train_on, shot_noise_in_optimizer=nc.shot_noise_in_optimizer,
         objective=oc.type if oc else "mean", alpha=oc.alpha if oc else 1.0,
-        warm_start=warm_start,
+        warm_start=warm_start, deadline=deadline,
     )
 
 
-def _evaluate(params, n, edges, costs, p, nc: NoiseConfig, mc: MitigationConfig | None, p2=None) -> dict:
+def _evaluate(params, n, edges, costs, p, nc: NoiseConfig, mc: MitigationConfig | None, p2=None, deadline=None) -> dict:
     """Evaluate the same final angles ideal, noisy and mitigated. Values are expected cuts."""
     r01, r10 = nc.flip_probs
     p2 = nc.p2 if p2 is None else p2
@@ -109,21 +117,22 @@ def _evaluate(params, n, edges, costs, p, nc: NoiseConfig, mc: MitigationConfig 
     if mc is not None and mc.readout:
         out["readout"] = readout_mitigate(noisy, r01, r10, n)
     if mc is not None and mc.zne:
-        out["zne"] = run_zne(params, p, n, edges, costs, nc.p1, p2, r01, r10, mc.zne_factors, mc.zne_method)
+        out["zne"] = run_zne(params, p, n, edges, costs, nc.p1, p2, r01, r10, mc.zne_factors, mc.zne_method,
+                             deadline=deadline)
         if mc.readout:
             out["readout+zne"] = run_zne(params, p, n, edges, costs, nc.p1, p2, r01, r10,
-                                         mc.zne_factors, mc.zne_method, readout_fix=True)
+                                         mc.zne_factors, mc.zne_method, readout_fix=True, deadline=deadline)
     return out
 
 
-def _noise_result(n, edges, costs, p, restarts, seed, nc, mc, oc) -> NoiseResult:
+def _noise_result(n, edges, costs, p, restarts, seed, nc, mc, oc, deadline=None) -> NoiseResult:
     max_cut = float(costs.max())
     optimal = costs == max_cut
     ratio = lambda v: v / max_cut if max_cut > 0 else 0.0
     as_dict = lambda probs: {bitstr(z, n): float(probs[z]) for z in range(2 ** n)}
 
-    params = _optimize_noisy(n, edges, costs, p, restarts, seed, nc, oc)["params"]
-    ev = _evaluate(params, n, edges, costs, p, nc, mc)
+    params = _optimize_noisy(n, edges, costs, p, restarts, seed, nc, oc, deadline=deadline)["params"]
+    ev = _evaluate(params, n, edges, costs, p, nc, mc, deadline=deadline)
 
     def point(probs, sampled=False) -> NoisePoint:
         best_of_shots, most_frequent = None, int(np.argmax(probs))
@@ -177,6 +186,11 @@ def _noise_result(n, edges, costs, p, restarts, seed, nc, mc, oc) -> NoiseResult
 
 @app.post("/api/noise-sweep", response_model=SweepResponse)
 def noise_sweep(request: NoiseSweepRequest) -> SweepResponse:
+    with solve_slot() as deadline:
+        return _noise_sweep(request, deadline)
+
+
+def _noise_sweep(request: NoiseSweepRequest, deadline) -> SweepResponse:
     n = len(request.nodes)
     edges = [tuple(e) for e in request.edges]
     costs = compute_costs(n, edges)
@@ -193,9 +207,9 @@ def noise_sweep(request: NoiseSweepRequest) -> SweepResponse:
         else:
             p, p2, warm = 1, float(x), None
         params = _optimize_noisy(n, edges, costs, p, request.restarts, request.seed, nc, oc,
-                                 p2=p2, warm_start=warm)["params"]
+                                 p2=p2, warm_start=warm, deadline=deadline)["params"]
         prev_params, prev_p = params, p
-        ev = _evaluate(params, n, edges, costs, p, nc, mc, p2=p2)
+        ev = _evaluate(params, n, edges, costs, p, nc, mc, p2=p2, deadline=deadline)
         points.append(SweepPoint(
             x=float(x),
             ideal=ratio(float(ev["ideal"] @ costs)),
