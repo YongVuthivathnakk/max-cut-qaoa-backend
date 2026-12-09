@@ -3,13 +3,6 @@ import time
 import numpy as np
 
 
-def brute_force(n: int, costs: np.ndarray) -> dict:
-    """Iterate all 2**n states and return the best cut."""
-    t0 = time.time()
-    z = int(np.argmax(costs))
-    return dict(cut=float(costs[z]), z=z, evals=2 ** n, time=time.time() - t0)
-
-
 def greedy(n: int, edges: list, costs: np.ndarray, seed: int = 0) -> dict:
     """Vertex-by-vertex greedy assignment."""
     rng = np.random.default_rng(seed)

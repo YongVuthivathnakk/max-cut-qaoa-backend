@@ -31,13 +31,15 @@ def zne_extrapolate(factors: list[int], values: list[float], method: str) -> tup
     return coeffs.tolist(), float(np.polyval(coeffs, 0.0))
 
 
-def run_zne(params, p, n, edges, costs, p1, p2, r01, r10, factors, method, readout_fix=False, deadline=None) -> dict:
+def run_zne(params, p, n, edges, costs, p1, p2, r01, r10, factors, method, readout_fix=False, deadline=None,
+            engine=None) -> dict:
     """Evaluate <C> at each folding scale (optionally readout-mitigating each run), then extrapolate."""
+    simulate = engine.measured_probs if engine is not None else measured_probs
     values = []
     for s in factors:
         if deadline is not None:
             deadline.check()
-        probs = measured_probs(params, p, n, edges, p1, p2, r01, r10, scale=s)
+        probs = simulate(params, p, n, edges, p1, p2, r01, r10, scale=s)
         if readout_fix:
             probs = readout_mitigate(probs, r01, r10, n)
         values.append(float(probs @ costs))

@@ -34,7 +34,7 @@ def expected_cut(params: np.ndarray, p: int, costs: np.ndarray) -> float:
     return float(np.sum(np.abs(psi) ** 2 * costs))
 
 
-def run_qaoa(n: int, edges: list, p: int = 1, restarts: int = 30, seed: int = 0, deadline=None) -> dict:
+def run_qaoa(n: int, edges: list, p: int = 1, restarts: int = 30, seed: int = 0, deadline=None, engine=None) -> dict:
     """Multi-restart COBYLA optimizer for QAOA.
 
     Returns dict with keys: exp_cut, ratio, probs, params, p, evals, time
@@ -42,6 +42,12 @@ def run_qaoa(n: int, edges: list, p: int = 1, restarts: int = 30, seed: int = 0,
     from solvers.graph_utils import compute_costs
     costs = compute_costs(n, edges)
     max_cut = costs.max()
+    if engine is None:  # numpy engine (the notebook's math)
+        objective = lambda x: -expected_cut(x, p, costs)  # costs passed explicitly (not closed over global)
+        final_probs = lambda x: np.abs(qaoa_state(x, p, costs)) ** 2
+    else:
+        objective = lambda x: -float(engine.ideal_probs(x, p, n, edges, costs) @ costs)
+        final_probs = lambda x: engine.ideal_probs(x, p, n, edges, costs)
 
     rng = np.random.default_rng(seed)
     best = None
@@ -56,7 +62,7 @@ def run_qaoa(n: int, edges: list, p: int = 1, restarts: int = 30, seed: int = 0,
             rng.uniform(0, np.pi / 2, p)
         ])
         res = minimize(
-            lambda x: -expected_cut(x, p, costs),  # costs passed explicitly (not closed over global)
+            objective,
             x0,
             method="COBYLA",
             options={"maxiter": 500, "rhobeg": 0.3}
@@ -65,7 +71,7 @@ def run_qaoa(n: int, edges: list, p: int = 1, restarts: int = 30, seed: int = 0,
         if best is None or res.fun < best.fun:
             best = res
 
-    probs = np.abs(qaoa_state(best.x, p, costs)) ** 2
+    probs = final_probs(best.x)
     exp_cut_val = -best.fun
     ratio = exp_cut_val / max_cut if max_cut > 0 else 0.0
 

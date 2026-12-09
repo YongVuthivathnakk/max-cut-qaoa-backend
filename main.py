@@ -12,14 +12,15 @@ from models.response import (
     NoiseResult, NoisePoint, MitigatedPoint, ZneDetail, GateCount, CvarResult,
 )
 from solvers.graph_utils import compute_costs, bitstr
-from solvers.qaoa_solver import run_qaoa, qaoa_state
-from solvers.qaoa_density import run_qaoa_noisy, measured_probs, cvar
+from solvers.qaoa_solver import run_qaoa
+from solvers.qaoa_density import run_qaoa_noisy, cvar
 from solvers.mitigation import readout_mitigate, run_zne
-from solvers.noise_model import sample_counts
 from solvers import classical as classical_solvers
+from solvers.engines import get_engine, warm_up
 from limits import solve_slot
 
 app = FastAPI(title="QAOA Max-Cut API", version="2.0.0")
+warm_up()  # import PennyLane / Qiskit Aer on the main thread, not inside a request
 
 app.add_middleware(
     CORSMiddleware,
@@ -47,12 +48,14 @@ def _solve(request: SolveRequest, deadline) -> SolveResponse:
     edges = [tuple(e) for e in request.edges]
     costs = compute_costs(n, edges)
     max_cut = float(costs.max())
+    engine = get_engine(request.simulator, request.noise.simulator if request.noise else "numpy")
 
     graph_info = GraphInfo(nodes=request.nodes, edges=request.edges, max_cut=max_cut)
 
     qaoa_result = None
     if "qaoa" in request.algorithms:
-        raw = run_qaoa(n=n, edges=edges, p=request.p, restarts=request.restarts, seed=request.seed, deadline=deadline)
+        raw = run_qaoa(n=n, edges=edges, p=request.p, restarts=request.restarts, seed=request.seed, deadline=deadline,
+                       engine=None if request.simulator == "numpy" else engine)
         fields = dict(
             expected_cut=raw["exp_cut"],
             approximation_ratio=raw["ratio"],
@@ -66,13 +69,12 @@ def _solve(request: SolveRequest, deadline) -> SolveResponse:
         if request.noise is not None:
             fields["noise"] = _noise_result(
                 n, edges, costs, request.p, request.restarts, request.seed,
-                request.noise, request.mitigation, request.objective, deadline,
+                request.noise, request.mitigation, request.objective, deadline, engine,
             )
         qaoa_result = QAOAResult(**fields)
 
     classical_results = {}
     algo_map = {
-        "brute_force": lambda: classical_solvers.brute_force(n, costs),
         "greedy": lambda: classical_solvers.greedy(n, edges, costs, request.seed),
         "local_search": lambda: classical_solvers.local_search(n, costs, request.restarts, request.seed),
         "random_sampling": lambda: classical_solvers.random_sampling(n, costs, 100, request.seed),
@@ -96,48 +98,52 @@ def _solve(request: SolveRequest, deadline) -> SolveResponse:
 # ── Noise helpers ─────────────────────────────────────────────────────────────
 
 def _optimize_noisy(n, edges, costs, p, restarts, seed, nc: NoiseConfig, oc: ObjectiveConfig | None,
-                    p2=None, warm_start=None, deadline=None):
+                    p2=None, warm_start=None, deadline=None, engine=None):
     r01, r10 = nc.flip_probs
     return run_qaoa_noisy(
         n=n, edges=edges, costs=costs, p=p, restarts=restarts, seed=seed,
         p1=nc.p1, p2=nc.p2 if p2 is None else p2, r01=r01, r10=r10,
         shots=nc.shots, train_on=nc.train_on, shot_noise_in_optimizer=nc.shot_noise_in_optimizer,
         objective=oc.type if oc else "mean", alpha=oc.alpha if oc else 1.0,
-        warm_start=warm_start, deadline=deadline,
+        warm_start=warm_start, deadline=deadline, engine=engine,
     )
 
 
-def _evaluate(params, n, edges, costs, p, nc: NoiseConfig, mc: MitigationConfig | None, p2=None, deadline=None) -> dict:
+def _evaluate(params, n, edges, costs, p, nc: NoiseConfig, mc: MitigationConfig | None, p2=None, deadline=None,
+              engine=None) -> dict:
     """Evaluate the same final angles ideal, noisy and mitigated. Values are expected cuts."""
     r01, r10 = nc.flip_probs
     p2 = nc.p2 if p2 is None else p2
-    ideal = np.abs(qaoa_state(params, p, costs)) ** 2
-    noisy = measured_probs(params, p, n, edges, nc.p1, p2, r01, r10)
+    engine = engine or get_engine("numpy")
+    ideal = engine.ideal_probs(params, p, n, edges, costs)
+    noisy = engine.measured_probs(params, p, n, edges, nc.p1, p2, r01, r10)
     out = {"ideal": ideal, "noisy": noisy}
     if mc is not None and mc.readout:
         out["readout"] = readout_mitigate(noisy, r01, r10, n)
     if mc is not None and mc.zne:
         out["zne"] = run_zne(params, p, n, edges, costs, nc.p1, p2, r01, r10, mc.zne_factors, mc.zne_method,
-                             deadline=deadline)
+                             deadline=deadline, engine=engine)
         if mc.readout:
             out["readout+zne"] = run_zne(params, p, n, edges, costs, nc.p1, p2, r01, r10,
-                                         mc.zne_factors, mc.zne_method, readout_fix=True, deadline=deadline)
+                                         mc.zne_factors, mc.zne_method, readout_fix=True, deadline=deadline,
+                                         engine=engine)
     return out
 
 
-def _noise_result(n, edges, costs, p, restarts, seed, nc, mc, oc, deadline=None) -> NoiseResult:
+def _noise_result(n, edges, costs, p, restarts, seed, nc, mc, oc, deadline=None, engine=None) -> NoiseResult:
     max_cut = float(costs.max())
     optimal = costs == max_cut
     ratio = lambda v: v / max_cut if max_cut > 0 else 0.0
     as_dict = lambda probs: {bitstr(z, n): float(probs[z]) for z in range(2 ** n)}
 
-    params = _optimize_noisy(n, edges, costs, p, restarts, seed, nc, oc, deadline=deadline)["params"]
-    ev = _evaluate(params, n, edges, costs, p, nc, mc, deadline=deadline)
+    engine = engine or get_engine("numpy")
+    params = _optimize_noisy(n, edges, costs, p, restarts, seed, nc, oc, deadline=deadline, engine=engine)["params"]
+    ev = _evaluate(params, n, edges, costs, p, nc, mc, deadline=deadline, engine=engine)
 
     def point(probs, sampled=False) -> NoisePoint:
         best_of_shots, most_frequent = None, int(np.argmax(probs))
         if sampled and nc.shots:
-            counts = sample_counts(probs, nc.shots, seed)
+            counts = engine.sample_counts(probs, nc.shots, seed)
             best_of_shots = float(costs[counts > 0].max())
             most_frequent = int(np.argmax(counts))
         exp = float(probs @ costs)
@@ -197,6 +203,7 @@ def _noise_sweep(request: NoiseSweepRequest, deadline) -> SweepResponse:
     max_cut = float(costs.max())
     nc, mc, oc = request.noise, request.mitigation, request.objective
     ratio = lambda v: v / max_cut if max_cut > 0 else 0.0
+    engine = get_engine(request.simulator, nc.simulator)
 
     points: list[SweepPoint] = []
     prev_params, prev_p = None, None
@@ -207,9 +214,9 @@ def _noise_sweep(request: NoiseSweepRequest, deadline) -> SweepResponse:
         else:
             p, p2, warm = 1, float(x), None
         params = _optimize_noisy(n, edges, costs, p, request.restarts, request.seed, nc, oc,
-                                 p2=p2, warm_start=warm, deadline=deadline)["params"]
+                                 p2=p2, warm_start=warm, deadline=deadline, engine=engine)["params"]
         prev_params, prev_p = params, p
-        ev = _evaluate(params, n, edges, costs, p, nc, mc, p2=p2, deadline=deadline)
+        ev = _evaluate(params, n, edges, costs, p, nc, mc, p2=p2, deadline=deadline, engine=engine)
         points.append(SweepPoint(
             x=float(x),
             ideal=ratio(float(ev["ideal"] @ costs)),
