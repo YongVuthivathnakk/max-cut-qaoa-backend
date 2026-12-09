@@ -32,10 +32,13 @@ extrapolation by local gate folding (1×/3×/5×). The optimizer is COBYLA; the 
 main.py                 endpoints
 models/                 Pydantic request/response models (the API contract)
 solvers/qaoa_solver.py  ideal QAOA (math from maxcut_qaoa_k4.ipynb, unchanged)
-solvers/classical.py    goemans_williamson, brute_force, greedy, local_search, random_sampling
+solvers/classical.py    goemans_williamson, greedy, local_search, random_sampling
 solvers/noise_model.py  density-matrix gates and channels
 solvers/qaoa_density.py noisy QAOA circuit, gate folding, CVaR
 solvers/mitigation.py   readout mitigation, ZNE
+solvers/engines.py      simulator choice: circuit (numpy | pennylane) x noise (numpy | qiskit_aer)
+solvers/pennylane_engine.py  ideal circuit on PennyLane lightning.qubit
+solvers/aer_engine.py   noisy circuit on Qiskit AerSimulator (density matrix + NoiseModel)
 ```
 
 ## Tests

@@ -6,9 +6,12 @@ MAX_NODES = 12
 MAX_EDGES = MAX_NODES * (MAX_NODES - 1) // 2
 MAX_SEED = 2**32 - 1
 
+# Which simulator runs the circuit (ideal run) and which runs the noise. Same math, same results.
+CircuitSimulator = Literal["numpy", "pennylane"]
+NoiseSimulator = Literal["numpy", "qiskit_aer"]
+
 VALID_ALGORITHMS = {
     "qaoa",
-    "brute_force",
     "greedy",
     "local_search",
     "random_sampling",
@@ -42,6 +45,7 @@ class NoiseConfig(BaseModel):
     shots: Optional[int] = Field(None, ge=100, le=100_000, description="None = exact probs")
     train_on: Literal["noisy", "ideal"] = "noisy"
     shot_noise_in_optimizer: bool = False
+    simulator: NoiseSimulator = "numpy"
 
     @property
     def flip_probs(self) -> tuple[float, float]:
@@ -87,8 +91,9 @@ class SolveRequest(BaseModel):
     p: int = Field(default=1, ge=1, le=3)
     restarts: int = Field(default=10, ge=1, le=20)
     seed: int = Field(default=42, ge=0, le=MAX_SEED)
+    simulator: CircuitSimulator = "numpy"
     algorithms: list[str] = Field(
-        default=["qaoa", "brute_force", "greedy", "local_search"]
+        default=["qaoa", "goemans_williamson"]
     )
     noise: Optional[NoiseConfig] = None
     mitigation: Optional[MitigationConfig] = None
@@ -126,6 +131,7 @@ class NoiseSweepRequest(BaseModel):
     objective: Optional[ObjectiveConfig] = None
     restarts: int = Field(default=3, ge=1, le=5)
     seed: int = Field(default=42, ge=0, le=MAX_SEED)
+    simulator: CircuitSimulator = "numpy"
     sweep: SweepConfig
 
     @model_validator(mode="after")

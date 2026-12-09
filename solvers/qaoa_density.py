@@ -81,14 +81,16 @@ def run_qaoa_noisy(
     alpha: float = 1.0,
     warm_start: np.ndarray | None = None,
     deadline=None,
+    engine=None,
 ) -> dict:
     """Multi-restart COBYLA under the chosen training mode. Returns params, evals, time."""
-    from solvers.qaoa_solver import qaoa_state
+    from solvers.engines import get_engine
+    engine = engine or get_engine("numpy")
 
     def distribution(x):
         if train_on == "ideal":
-            return np.abs(qaoa_state(x, p, costs)) ** 2
-        return measured_probs(x, p, n, edges, p1, p2, r01, r10)
+            return engine.ideal_probs(x, p, n, edges, costs)
+        return engine.measured_probs(x, p, n, edges, p1, p2, r01, r10)
 
     sample_rng = np.random.default_rng(seed + 1)
 
@@ -97,7 +99,7 @@ def run_qaoa_noisy(
             deadline.check()
         probs = distribution(x)
         if shot_noise_in_optimizer and shots:
-            probs = sample_counts(probs, shots, int(sample_rng.integers(1 << 31))) / shots
+            probs = engine.sample_counts(probs, shots, int(sample_rng.integers(1 << 31))) / shots
         return -(cvar(probs, costs, alpha) if objective == "cvar" else float(probs @ costs))
 
     rng = np.random.default_rng(seed)
